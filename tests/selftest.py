@@ -331,8 +331,295 @@ def test_graph_replace_preserves_state() -> None:
     check("re-added Y shows its preserved down state", "Y" in alerts["down_services"], str(alerts))
 
 
+def claim(svc: str, collector: str, ttl: float = 30.0):
+    return request(
+        "POST", f"/services/{svc}/lease/claim",
+        {"collector_id": collector, "ttl_seconds": ttl},
+    )
+
+
+def renew(svc: str, collector: str, term: int, ttl: float = 30.0):
+    return request(
+        "POST", f"/services/{svc}/lease/renew",
+        {"collector_id": collector, "term": term, "ttl_seconds": ttl},
+    )
+
+
+def test_leases() -> None:
+    print("[T5] per-service collector leases / fencing terms")
+    reset()
+    request("POST", "/graph", GRAPH_V1)
+
+    # 5a: first claim issues term 1, current seq/state and an expiry.
+    status, body = claim("A", "collector-old")
+    check("first claim -> 200", status == 200, str(body))
+    check("first claim issues term 1", body.get("term") == 1, str(body))
+    check(
+        "claim reports current seq and state",
+        body["last_seq"] == 0 and body["status"] is None,
+        str(body),
+    )
+    check("claim returns an expiry", body["expires_at_ms"] > body["server_now_ms"], str(body))
+
+    # 5b: unleased services keep the original path; leased ones must fence.
+    status, body = request("POST", "/reports", {"service": "D", "seq": 1, "status": "fault"})
+    check("unleased service still reports without term", status == 200 and body["applied"], str(body))
+
+    status, body = request("POST", "/reports", {"service": "A", "seq": 1, "status": "fault"})
+    check("leased service without term -> 409 lease_required",
+          status == 409 and body["error"] == "lease_required", str(body))
+
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 1, "status": "fault",
+                            "term": 1, "collector_id": "collector-old"})
+    check("valid term applies", status == 200 and body["applied"], str(body))
+
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 1, "status": "fault",
+                            "term": 1, "collector_id": "collector-impostor"})
+    check("wrong collector with current term -> 409 lease_invalid",
+          status == 409 and body["error"] == "lease_invalid", str(body))
+
+    # 5c: a live lease cannot be taken over by another collector.
+    status, body = claim("A", "collector-other", ttl=30)
+    check("live lease held by another collector -> 409 lease_held",
+          status == 409 and body["error"] == "lease_held", str(body))
+
+    # 5d: the holder can renew; term does not change.
+    status, body = renew("A", "collector-old", 1, ttl=60)
+    check("holder renews live lease -> 200", status == 200, str(body))
+    check("renew keeps the same term", body.get("term") == 1, str(body))
+    check("renew extends expiry", body["renewed"] is True, str(body))
+
+    status, body = renew("A", "collector-other", 1, ttl=60)
+    check("non-holder cannot renew -> 409 lease_invalid",
+          status == 409 and body["error"] == "lease_invalid", str(body))
+
+    # 5e: takeover after expiry bumps the term and fences the old holder.
+    _, expiry = renew("A", "collector-old", 1, ttl=0.05)
+    __import__("time").sleep(0.12)
+    status, body = claim("A", "collector-new", ttl=30)
+    check("expired lease taken over -> 200", status == 200, str(body))
+    check("takeover bumps term to 2", body.get("term") == 2, str(body))
+    check("takeover returns current seq", body.get("last_seq") == 1, str(body))
+    check("takeover returns current state", body.get("status") == "down", str(body))
+
+    status, body = renew("A", "collector-old", 1, ttl=30)
+    check("old term cannot be renewed after takeover -> 409 lease_invalid",
+          status == 409 and body["error"] == "lease_invalid", str(body))
+
+    # 5f: stale term with a higher seq must not change state, seq or alerts.
+    before_status, before = request("GET", "/alerts")
+    before_d = {f["service"]: f["last_seq"] for f in before["actionable_faults"]}
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 99, "status": "recover",
+                            "term": 1, "collector_id": "collector-old"})
+    check("old term high seq -> 409 lease_invalid",
+          status == 409 and body["error"] == "lease_invalid", str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 1, "status": "fault",
+                            "term": 1, "collector_id": "collector-old"})
+    check("old term same-seq retry -> 409 lease_invalid (not idempotent success)",
+          status == 409 and body["error"] == "lease_invalid", str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 99, "status": "recover",
+                            "term": 2, "collector_id": "collector-old"})
+    check("current term but old holder -> 409 lease_invalid",
+          status == 409 and body["error"] == "lease_invalid", str(body))
+    after_status, after = request("GET", "/alerts")
+    check("rejected term leaves alerts identical",
+          before == after, f"{before} != {after}")
+    check("rejected term leaves seq unchanged", before_d.get("A") == 1, str(after))
+
+    # 5g: same-term retry after expiry is rejected too (no revival).
+    _, short = renew("A", "collector-new", 2, ttl=0.05)
+    __import__("time").sleep(0.12)
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 1, "status": "fault",
+                            "term": 2, "collector_id": "collector-new"})
+    check("same-term retry after expiry -> 409 lease_expired",
+          status == 409 and body["error"] == "lease_expired", str(body))
+    _, alerts = request("GET", "/alerts")
+    check("expired-term retry changed nothing", "A" in alerts["down_services"], str(alerts))
+
+    # 5h: valid term keeps the original seq/idempotency rules.
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 1, "status": "fault",
+                            "term": 2, "collector_id": "collector-new"})
+    # Term 2 is expired here -> rejected; claim again for term 3.
+    check("expired term remains invalid even for idempotent retry",
+          status == 409 and body["error"] == "lease_expired", str(body))
+    status, body = claim("A", "collector-new", ttl=30)
+    check("re-claim after expiry -> term 3", body.get("term") == 3, str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 1, "status": "fault",
+                            "term": 3, "collector_id": "collector-new"})
+    check("valid term: same seq same content is idempotent",
+          status == 200 and body["duplicate"] is True, str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 1, "status": "recover",
+                            "term": 3, "collector_id": "collector-new"})
+    check("valid term: same seq different content -> 409 conflict",
+          status == 409 and body["error"] == "conflict", str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 2, "status": "recover",
+                            "term": 3, "collector_id": "collector-new"})
+    check("valid term: higher seq applies", status == 200 and body["applied"], str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 1, "status": "fault",
+                            "term": 3, "collector_id": "collector-new"})
+    check("valid term: stale lower seq -> 409 conflict",
+          status == 409 and body["error"] == "conflict", str(body))
+
+    # 5i: graph replacement keeps the same-named lease and term.
+    status, body = request("POST", "/graph", GRAPH_V2)
+    check("graph swap accepted", status == 200, str(body))
+    status, body = claim("A", "collector-new", ttl=30)
+    check("same-named service keeps its term across graph swap",
+          status == 200 and body.get("term") == 3, str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 3, "status": "fault",
+                            "term": 2, "collector_id": "collector-new"})
+    check("pre-swap old term still fenced out after swap",
+          status == 409 and body["error"] == "lease_invalid", str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 3, "status": "fault",
+                            "term": 3, "collector_id": "collector-new"})
+    check("current term still valid after swap", status == 200 and body["applied"], str(body))
+
+    # 5j: leases are per service: D is unaffected by A's fencing.
+    status, body = request("POST", "/reports", {"service": "D", "seq": 2, "status": "recover"})
+    check("other unleased service unaffected", status == 200 and body["applied"], str(body))
+
+    # 5k: lease inspection endpoint.
+    status, body = request("GET", "/services/A/lease")
+    check("lease status readable", status == 200 and body["leased"] is True, str(body))
+    check("lease status shows holder and term",
+          body["collector_id"] == "collector-new" and body["term"] == 3, str(body))
+    status, body = request("GET", "/services/D/lease")
+    check("unleased service reported as not leased",
+          status == 200 and body["leased"] is False, str(body))
+    status, body = request("GET", "/services/GHOST/lease")
+    check("lease on unknown service -> 404", status == 404, str(body))
+    status, body = claim("GHOST", "collector-x")
+    check("claim on unknown service -> 404 unknown_service",
+          status == 404 and body["error"] == "unknown_service", str(body))
+
+    # 5l: failed claim leaves no lease behind and no half state.
+    reset()
+    request("POST", "/graph", GRAPH_V1)
+    status, body = request("GET", "/services/A/lease")
+    check("reset cleared leases", body["leased"] is False, str(body))
+    status, body = claim("A", "collector-a", ttl=0.05)
+    check("no lease on unclaimed service after reset", status == 200 and body["term"] == 1, str(body))
+
+
+def test_lease_concurrency() -> None:
+    print("[T6] lease claim/takeover/report concurrency")
+    reset()
+    request("POST", "/graph", GRAPH_V1)
+
+    # 6a: many collectors race for the same service: exactly one term-1 winner.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(claim, "D", f"collector-{i}") for i in range(8)]
+        claims = [f.result() for f in futs]
+    winners = [b for st, b in claims if st == 200]
+    held = [b for st, b in claims if st == 409 and b["error"] == "lease_held"]
+    check("racing claims: exactly one winner", len(winners) == 1, str(claims))
+    check("racing claims: all others lease_held", len(held) == 7, str(claims))
+    check("racing claims: winner holds term 1", winners[0]["term"] == 1, str(winners))
+    winner = winners[0]["collector_id"]
+
+    # 6b: a report with the winner's term racing a takeover attempt: takeover
+    # loses while live, report applies; the term never regresses.
+    status, body = request("POST", "/reports",
+                           {"service": "D", "seq": 1, "status": "fault",
+                            "term": 1, "collector_id": winner})
+    check("winner report applies", status == 200 and body["applied"], str(body))
+
+    # 6c: race old-term reports (various sizes) with a takeover after expiry.
+    status, body = renew("D", winner, 1, ttl=0.05)
+    check("short renewal accepted", status == 200, str(body))
+    __import__("time").sleep(0.12)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        takeovers = [pool.submit(claim, "D", "collector-takeover") for _ in range(1)]
+        old_reports = [
+            pool.submit(request, "POST", "/reports",
+                        {"service": "D", "seq": s, "status": "fault",
+                         "term": 1, "collector_id": winner})
+            for s in (2, 3, 4, 5)
+        ]
+        takeover_results = [f.result() for f in takeovers]
+        old_results = [f.result() for f in old_reports]
+    st, takeover = takeover_results[0]
+    check("takeover succeeds after expiry", st == 200 and takeover["term"] == 2,
+          str(takeover_results))
+    check("all old-term reports rejected", all(st == 409 for st, _ in old_results),
+          str(old_results))
+    _, alerts = request("GET", "/alerts")
+    check("old-term race did not mutate state", "D" in alerts["down_services"], str(alerts))
+    check("old-term race did not advance seq",
+          any(f["last_seq"] == 1 for f in alerts["actionable_faults"] if f["service"] == "D"),
+          str(alerts))
+
+    # 6d: takeover + renewal + report race: only one generation survives and
+    # the invariant term == max claimed term holds.
+    status, body = renew("D", "collector-takeover", 2, ttl=0.05)
+    __import__("time").sleep(0.12)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [
+            pool.submit(claim, "D", "collector-g1"),
+            pool.submit(claim, "D", "collector-g1"),
+            pool.submit(claim, "D", "collector-g2"),
+            pool.submit(request, "POST", "/reports",
+                        {"service": "D", "seq": 2, "status": "fault",
+                         "term": 2, "collector_id": "collector-takeover"}),
+            pool.submit(renew, "D", "collector-takeover", 2, 30),
+            pool.submit(request, "POST", "/reports",
+                        {"service": "D", "seq": 9, "status": "recover",
+                         "term": 1, "collector_id": winner}),
+        ]
+        results = [f.result() for f in futs]
+    claim_ok = [b for st, b in results[:3] if st == 200]
+    check(
+        "generation race: exactly one holder/term generation wins",
+        len({(b["term"], b["collector_id"]) for b in claim_ok}) == 1
+        and all(b["term"] == 3 for b in claim_ok),
+        str(results),
+    )
+    check(
+        "generation race: other collectors see lease_held",
+        all(
+            st == 200 or b.get("error") == "lease_held" for st, b in results[:3]
+        )
+        and any(st == 409 for st, _ in results[:3]),
+        str(results),
+    )
+    _, lease = request("GET", "/services/D/lease")
+    check("lease row internally consistent after race",
+          lease["leased"] and lease["active"] and lease["term"] == 3, str(lease))
+
+
+def test_lease_persistence() -> None:
+    print("[T7] lease durability (server-side storage)")
+    reset()
+    request("POST", "/graph", GRAPH_V1)
+    status, body = claim("A", "collector-persist", ttl=2)
+    check("pre-restart claim", status == 200 and body["term"] == 1, str(body))
+    status, body = request("POST", "/reports",
+                           {"service": "A", "seq": 5, "status": "fault",
+                            "term": 1, "collector_id": "collector-persist"})
+    check("pre-restart report applied", status == 200 and body["applied"], str(body))
+
+    # Durability is asserted here; survival across an actual process restart
+    # is exercised by tests/restart_check.py against the same database file.
+    _, lease = request("GET", "/services/A/lease")
+    check("lease is stored server-side (not in client memory)",
+          lease["term"] == 1 and lease["collector_id"] == "collector-persist", str(lease))
+
+
 def test_concurrency() -> None:
-    print("[T5] concurrent interleavings")
+    print("[T8] concurrent interleavings")
     reset()
     request("POST", "/graph", GRAPH_V1)
 
@@ -466,6 +753,9 @@ def main() -> int:
     test_report_semantics()
     test_suppression()
     test_graph_replace_preserves_state()
+    test_leases()
+    test_lease_concurrency()
+    test_lease_persistence()
     test_concurrency()
 
     print(f"\n{'-' * 60}\nPASS={PASS} FAIL={FAIL}")

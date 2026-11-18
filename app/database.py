@@ -59,6 +59,27 @@ CREATE TABLE IF NOT EXISTS events (
     applied         INTEGER NOT NULL,
     recorded_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+-- Per-service collector leases.  Keyed by service name (not by graph
+-- revision) so the term survives whole-graph replacements and re-adds.
+-- ``term`` only ever grows; a lease row is updated in place so an expired or
+-- superseded term can never become valid again.
+CREATE TABLE IF NOT EXISTS service_leases (
+    service         TEXT PRIMARY KEY,
+    term            INTEGER NOT NULL CHECK (term > 0),
+    collector_id    TEXT NOT NULL,
+    expires_at_ms   INTEGER NOT NULL,
+    acquired_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    renewed_at      TEXT
+);
+
+-- Lease decisions use a clock that never moves backwards, even across a
+-- process restart or a wall-clock rollback.  ``last_ms`` is the highest lease
+-- timestamp ever observed by a committed lease write.
+CREATE TABLE IF NOT EXISTS lease_clock (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    last_ms         INTEGER NOT NULL
+);
 """
 
 _local = threading.local()

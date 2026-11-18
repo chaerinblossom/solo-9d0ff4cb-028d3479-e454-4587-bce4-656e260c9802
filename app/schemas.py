@@ -29,6 +29,59 @@ class ReportPayload(BaseModel):
     service: str = Field(..., min_length=1)
     seq: int = Field(..., gt=0, description="Strictly positive, increasing per service")
     status: Status
+    term: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Lease term issued by /services/{service}/lease/claim. Required once "
+            "the service has been leased; must be the current, unexpired term."
+        ),
+    )
+    collector_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description=(
+            "Optional collector identity. When supplied it must be the current "
+            "lease holder; the term alone is sufficient fence for coverage."
+        ),
+    )
+
+
+class LeaseClaimPayload(BaseModel):
+    collector_id: str = Field(
+        ..., min_length=1, max_length=200, description="Stable identity of the collecting instance"
+    )
+    ttl_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=86400,
+        description="Requested lease lifetime; capped by the server maximum",
+    )
+
+
+class LeaseRenewPayload(BaseModel):
+    collector_id: str = Field(..., min_length=1, max_length=200)
+    term: int = Field(..., gt=0, description="Current lease term held by this collector")
+    ttl_seconds: float = Field(default=30.0, gt=0, le=86400)
+
+
+class LeaseResponse(BaseModel):
+    service: str
+    term: int
+    collector_id: str
+    expires_at: str
+    expires_at_ms: int
+    ttl_seconds: float
+    server_now: str
+    server_now_ms: int
+    last_seq: int = Field(
+        0, description="Last applied report seq for the service (0 when never reported)"
+    )
+    status: Optional[Literal["up", "down"]] = Field(
+        None, description="Current recorded state, or null when never reported"
+    )
+    renewed: bool = False
 
 
 class RootCause(BaseModel):
